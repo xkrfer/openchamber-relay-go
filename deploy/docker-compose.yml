@@ -1,0 +1,51 @@
+# OpenChamber relay (Go) behind Caddy (automatic HTTPS via Let's Encrypt).
+#
+# 1. Point a DNS A/AAAA record (e.g. relay.example.com) at this machine.
+# 2. Set RELAY_DOMAIN below (or export it in the environment).
+# 3. docker compose up -d
+#
+# Your relay endpoint is then: wss://relay.example.com/ws
+# Health check:                https://relay.example.com/health
+
+services:
+  relay:
+    build: ..
+    restart: unless-stopped
+    environment:
+      # Optional: enable per-server usage accounting (SQLite on the volume below).
+      - RELAY_USAGE_DB=/data/usage.sqlite
+      # Encrypted shares (ciphertext only) live on the same volume.
+      - RELAY_SHARE_DIR=/data/shares
+      # Webhook mailbox: events for a sleeping machine, encrypted to its key, kept at most 48 hours.
+      - RELAY_HOOK_DIR=/data/hooks
+      # Optional: turn the webhook mailbox off (OpenChamber then takes events only directly).
+      # - RELAY_HOOKS=off
+      # Optional: relay-wide mailbox limits and how long an idle registration stays.
+      # - RELAY_HOOK_MAX_MB=1024
+      # - RELAY_HOOK_MAX_EVENTS=20000
+      # - RELAY_HOOK_MAX_MAILBOXES=10000
+      # - RELAY_HOOK_IDLE_DAYS=30
+      # Optional: a different public origin for share links (default: the relay's own).
+      # - SHARE_ORIGIN=https://share.example.com
+    volumes:
+      - relay-data:/data
+    expose:
+      - "8788"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - RELAY_DOMAIN=${RELAY_DOMAIN:-relay.example.com}
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    command: caddy reverse-proxy --from https://${RELAY_DOMAIN:-relay.example.com} --to http://relay:8788
+
+volumes:
+  relay-data:
+  caddy-data:
+  caddy-config:

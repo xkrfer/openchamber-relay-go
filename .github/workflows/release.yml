@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  validate:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  release:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build release binaries
+        run: |
+          mkdir -p dist
+          for target in \
+            "linux amd64 openchamber-relay-linux-amd64" \
+            "linux arm64 openchamber-relay-linux-arm64" \
+            "darwin amd64 openchamber-relay-darwin-amd64" \
+            "darwin arm64 openchamber-relay-darwin-arm64" \
+            "windows amd64 openchamber-relay-windows-amd64.exe"
+          do
+            set -- $target
+            GOOS=$1 GOARCH=$2 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "dist/$3" ./cmd/openchamber-relay
+          done
+          (cd dist && sha256sum openchamber-relay-* > checksums.txt)
+          ls -lh dist
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --generate-notes
+          fi

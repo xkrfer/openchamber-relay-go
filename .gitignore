@@ -1,0 +1,7 @@
+/openchamber-relay
+/bin/
+/data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.DS_Store

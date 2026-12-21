@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: Unit & integration tests
+        run: go test -race -v ./...
+      - name: Build static binary & health check
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o openchamber-relay ./cmd/openchamber-relay
+          HOST=127.0.0.1 PORT=8788 RELAY_USAGE_DB=/tmp/usage.sqlite RELAY_SHARE_DIR=/tmp/shares RELAY_HOOK_DIR=/tmp/hooks ./openchamber-relay &
+          PID=$!
+          trap "kill -TERM $PID 2>/dev/null || true" EXIT
+          for _ in $(seq 1 30); do curl -sf http://127.0.0.1:8788/health && break; sleep 0.5; done
+          curl -sf http://127.0.0.1:8788/health | grep -q '"ok":true'

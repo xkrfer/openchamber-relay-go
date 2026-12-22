@@ -275,6 +275,11 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request) {
 
 	id := newShareID()
 	if err := h.Backend.PutBlob(id, body); err != nil {
+		if errors.Is(err, ErrShareCapacity) {
+			w.Header().Set("Retry-After", "60")
+			writeText(w, http.StatusServiceUnavailable, "Share storage capacity exceeded")
+			return
+		}
 		writeText(w, http.StatusServiceUnavailable, "Could not create share")
 		return
 	}

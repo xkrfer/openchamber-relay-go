@@ -20,7 +20,7 @@ A standalone Go implementation of [openchamber/openchamber-relay](https://github
 
 ### Bare Binary
 
-Requires Go ≥ 1.26:
+Requires Go ≥ 1.26.12:
 
 ```sh
 go build -o openchamber-relay ./cmd/openchamber-relay
@@ -112,6 +112,15 @@ All environment variables match the upstream Node/Docker adapter:
 | `RELAY_HOOK_MAX_EVENTS` | `20000` | Relay-wide waiting event cap |
 | `RELAY_HOOK_MAX_MAILBOXES` | `10000` | Relay-wide host mailbox cap |
 | `RELAY_HOOK_IDLE_DAYS` | `30` | Days without a sync before dropping an idle registration |
+| `RELAY_HOOK_READ_TIMEOUT_SEC` | `10` | Maximum seconds to read an inbound or host webhook request body |
+| `RELAY_SHARE_MAX_MB` | `1024` | Relay-wide encrypted share disk cap in MiB |
+| `RELAY_SHARE_MAX_COUNT` | `1000` | Relay-wide encrypted share file count cap |
+| `RELAY_MAX_WS_FRAME_MB` | `4` | Maximum WebSocket frame payload size in MiB (closes with `1009`) |
+| `RELAY_MAX_CONNS` | `4096` | Global concurrent WebSocket connection cap |
+| `RELAY_MAX_CONNS_PER_IP` | `64` | Per-IP concurrent WebSocket connection cap |
+| `RELAY_MAX_ROOMS` | `10000` | Global active room cap |
+| `RELAY_ALLOWED_ORIGINS` | *(empty = allow all)* | Optional comma-separated allowed WebSocket `Origin` values |
+| `RELAY_TRUST_PROXY` | `false` | Trust `X-Real-IP` / `X-Forwarded-For` for per-IP connection limits |
 
 ## Project Structure
 

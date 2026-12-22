@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -26,19 +27,42 @@ import (
 
 // Config configures a Relay Server instance.
 type Config struct {
-	UsageDBPath   string
-	ShareDir      string
-	ShareOrigin   string
-	HookDir       string
-	HooksDisabled bool
-	HookLimits    hooks.StoreLimits
-	FlushInterval time.Duration
+	UsageDBPath     string
+	ShareDir        string
+	ShareOrigin     string
+	ShareLimits     share.StoreLimits
+	HookDir         string
+	HooksDisabled   bool
+	HookLimits      hooks.StoreLimits
+	HookReadTimeout time.Duration
+	FlushInterval   time.Duration
+
+	// WebSocket & resource hardening options (all default to safe bounds when zero).
+	MaxWSFrameBytes int64
+	MaxConnsGlobal  int
+	MaxConnsPerIP   int
+	MaxRooms        int
+	AllowedOrigins  []string
+	TrustProxy      bool
+	RoomOptions     relay.RoomOptions
 }
 
 // Server is the OpenChamber private relay HTTP + WebSocket handler and lifecycle owner.
 type Server struct {
 	mu    sync.Mutex
 	rooms map[string]*relay.Room
+
+	connMu         sync.Mutex
+	totalConns     int
+	connsByIP      map[string]int
+	maxWSFrame     int64
+	maxConnsGlobal int
+	maxConnsPerIP  int
+	maxRooms       int
+	allowedOrigins []string
+	trustProxy     bool
+	roomOpts       relay.RoomOptions
+	replayGuard    *wsquery.ReplayGuard
 
 	usageStore    *usage.Store
 	shareStore    *share.FileStore
@@ -54,20 +78,52 @@ type Server struct {
 	doneCh   chan struct{}
 }
 
+func normalizeOrigins(raw []string) []string {
+	var out []string
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(strings.TrimRight(entry, "/"))
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
 // New initializes all enabled stores and starts background usage flushing / room eviction.
 func New(cfg Config) (*Server, error) {
 	if cfg.FlushInterval <= 0 {
 		cfg.FlushInterval = protocol.CounterFlushInterval
 	}
+	if cfg.MaxWSFrameBytes <= 0 {
+		cfg.MaxWSFrameBytes = protocol.DefaultMaxWSFrameBytes
+	}
+	if cfg.MaxConnsGlobal <= 0 {
+		cfg.MaxConnsGlobal = protocol.DefaultMaxConnsGlobal
+	}
+	if cfg.MaxConnsPerIP <= 0 {
+		cfg.MaxConnsPerIP = protocol.DefaultMaxConnsPerIP
+	}
+	if cfg.MaxRooms <= 0 {
+		cfg.MaxRooms = protocol.DefaultMaxRooms
+	}
 
 	s := &Server{
-		rooms:         make(map[string]*relay.Room),
-		hooksDisabled: cfg.HooksDisabled,
-		upgrader: websocket.Upgrader{
-			CheckOrigin: func(*http.Request) bool { return true },
-		},
-		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
+		rooms:          make(map[string]*relay.Room),
+		connsByIP:      make(map[string]int),
+		maxWSFrame:     cfg.MaxWSFrameBytes,
+		maxConnsGlobal: cfg.MaxConnsGlobal,
+		maxConnsPerIP:  cfg.MaxConnsPerIP,
+		maxRooms:       cfg.MaxRooms,
+		allowedOrigins: normalizeOrigins(cfg.AllowedOrigins),
+		trustProxy:     cfg.TrustProxy,
+		roomOpts:       cfg.RoomOptions,
+		replayGuard:    wsquery.NewReplayGuard(),
+		hooksDisabled:  cfg.HooksDisabled,
+		stopCh:         make(chan struct{}),
+		doneCh:         make(chan struct{}),
+	}
+	s.upgrader = websocket.Upgrader{
+		CheckOrigin: s.checkOrigin,
 	}
 
 	if cfg.UsageDBPath != "" {
@@ -80,7 +136,8 @@ func New(cfg Config) (*Server, error) {
 
 	if cfg.ShareDir != "" {
 		ss, err := share.OpenFileStore(share.FileStoreOptions{
-			Dir: cfg.ShareDir,
+			Dir:    cfg.ShareDir,
+			Limits: cfg.ShareLimits,
 			Nudge: func(serverID, shareID string) {
 				if room := s.existingRoom(serverID); room != nil {
 					room.NotifyShareState(shareID)
@@ -110,6 +167,9 @@ func New(cfg Config) (*Server, error) {
 		} else {
 			s.hookStore = hs
 			s.hookHandler = hooks.NewHandler(hs, hs.Admit)
+			if cfg.HookReadTimeout > 0 {
+				s.hookHandler.ReadTimeout = cfg.HookReadTimeout
+			}
 		}
 	}
 
@@ -123,11 +183,76 @@ func New(cfg Config) (*Server, error) {
 				return
 			case <-ticker.C:
 				s.flushAndEvictRooms()
+				s.replayGuard.Prune(time.Now().UnixMilli())
 			}
 		}
 	}()
 
 	return s, nil
+}
+
+func (s *Server) checkOrigin(r *http.Request) bool {
+	if len(s.allowedOrigins) == 0 {
+		return true
+	}
+	origin := strings.TrimSpace(strings.TrimRight(r.Header.Get("Origin"), "/"))
+	if origin == "" {
+		return true
+	}
+	for _, allowed := range s.allowedOrigins {
+		if allowed == "*" || strings.EqualFold(origin, allowed) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	if s.trustProxy {
+		if ip := strings.TrimSpace(r.Header.Get("X-Real-IP")); ip != "" {
+			return ip
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			first := xff
+			if idx := strings.IndexByte(xff, ','); idx >= 0 {
+				first = xff[:idx]
+			}
+			if ip := strings.TrimSpace(first); ip != "" {
+				return ip
+			}
+		}
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+func (s *Server) admitWSConn(ip string) (func(), bool) {
+	s.connMu.Lock()
+	if s.totalConns >= s.maxConnsGlobal || s.connsByIP[ip] >= s.maxConnsPerIP {
+		s.connMu.Unlock()
+		return nil, false
+	}
+	s.totalConns++
+	s.connsByIP[ip]++
+	s.connMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.connMu.Lock()
+			s.totalConns--
+			left := s.connsByIP[ip] - 1
+			if left > 0 {
+				s.connsByIP[ip] = left
+			} else {
+				delete(s.connsByIP, ip)
+			}
+			s.connMu.Unlock()
+		})
+	}, true
 }
 
 // UsageEnabled reports whether SQLite usage accounting is active.
@@ -145,15 +270,18 @@ func (s *Server) existingRoom(serverID string) *relay.Room {
 	return s.rooms[serverID]
 }
 
-func (s *Server) getOrCreateRoom(serverID string) *relay.Room {
+func (s *Server) getOrCreateRoom(serverID string) (*relay.Room, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	room := s.rooms[serverID]
 	if room == nil {
-		room = relay.NewRoom(serverID)
+		if len(s.rooms) >= s.maxRooms {
+			return nil, false
+		}
+		room = relay.NewRoom(serverID, s.roomOpts)
 		s.rooms[serverID] = room
 	}
-	return room
+	return room, true
 }
 
 func (s *Server) flushAndEvictRooms() {
@@ -336,13 +464,39 @@ func (s *Server) handleWSUpgrade(w http.ResponseWriter, r *http.Request) {
 	}
 	q := verdict.Query
 
+	if !s.checkOrigin(r) {
+		writeText(w, http.StatusForbidden, "Origin not allowed")
+		return
+	}
+
+	releaseConn, admitted := s.admitWSConn(s.clientIP(r))
+	if !admitted {
+		w.Header().Set("Retry-After", "5")
+		writeText(w, http.StatusTooManyRequests, "Too many connections")
+		return
+	}
+	defer releaseConn()
+
+	if q.Role == wsquery.RoleHostControl || q.Role == wsquery.RoleHostData {
+		if !s.replayGuard.CheckAndMark(q, time.Now().UnixMilli()) {
+			writeText(w, http.StatusConflict, "Handshake already used")
+			return
+		}
+	}
+
+	room, roomOK := s.getOrCreateRoom(q.ServerID)
+	if !roomOK {
+		w.Header().Set("Retry-After", "5")
+		writeText(w, http.StatusServiceUnavailable, "Relay at capacity")
+		return
+	}
+
 	rawConn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("[relay] upgrade failed: %v", err)
 		return
 	}
-	ws := relay.NewWSConn(rawConn)
-	room := s.getOrCreateRoom(q.ServerID)
+	ws := relay.NewWSConn(rawConn, s.maxWSFrame)
 
 	var onMessage func(relay.FrameType, []byte)
 	var onClose func()

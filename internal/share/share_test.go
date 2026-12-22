@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -406,5 +407,83 @@ func TestShareStoreFailingDiskCleanup(t *testing.T) {
 		if strings.HasSuffix(e.Name(), ".tmp") {
 			t.Fatalf("temp file left behind: %s", e.Name())
 		}
+	}
+}
+
+func TestShareStoreQuotaAndDiskFull(t *testing.T) {
+	dir := t.TempDir()
+	nowFn := func() time.Time { return time.Now() }
+	var failENOSPC atomic.Bool
+
+	store, err := OpenFileStore(FileStoreOptions{
+		Dir:           dir,
+		SweepInterval: time.Hour,
+		Now:           nowFn,
+		Limits: StoreLimits{
+			MaxBytes:  512,
+			MaxShares: 2,
+		},
+		WriteFile: func(path string, data []byte) error {
+			if failENOSPC.Load() {
+				return syscall.ENOSPC
+			}
+			return defaultWriteFileSynced(path, data)
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenFileStore: %v", err)
+	}
+	defer store.Close()
+
+	handler := NewHandler(store, "https://share.example.test")
+	handler.Now = nowFn
+	owner := newTestHost(t, handler, nowFn)
+
+	// Share 1 succeeds
+	rec1, _ := owner.createShare(t, 0)
+	if rec1.Code != http.StatusCreated {
+		t.Fatalf("share 1 expected 201, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	var c1 struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec1.Body.Bytes(), &c1)
+
+	// Share 2 succeeds (2 shares, within 512 bytes)
+	rec2, _ := owner.createShare(t, 0)
+	if rec2.Code != http.StatusCreated {
+		t.Fatalf("share 2 expected 201, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+
+	// Share 3 exceeds MaxShares=2 -> 503 with Retry-After
+	rec3, _ := owner.createShare(t, 0)
+	if rec3.Code != http.StatusServiceUnavailable || rec3.Header().Get("Retry-After") == "" {
+		t.Fatalf("share 3 expected 503 with Retry-After, got %d headers=%v", rec3.Code, rec3.Header())
+	}
+
+	// Closing share 1 deletes its blob and frees capacity
+	closeRec := owner.call(t, http.MethodPost, "/p/"+c1.ID+"/close", []byte(`{}`), "", nil)
+	if closeRec.Code != http.StatusOK {
+		t.Fatalf("close share 1 failed: %d %s", closeRec.Code, closeRec.Body.String())
+	}
+	if u := store.Usage(); u.Shares != 1 {
+		t.Fatalf("expected 1 active share after close, got %+v", u)
+	}
+
+	// Disk full (ENOSPC) -> 503 without leaking usage counters
+	failENOSPC.Store(true)
+	recENOSPC, _ := owner.createShare(t, 0)
+	if recENOSPC.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ENOSPC expected 503, got %d", recENOSPC.Code)
+	}
+	if u := store.Usage(); u.Shares != 1 {
+		t.Fatalf("usage leaked after ENOSPC: %+v", u)
+	}
+
+	// Recovery once disk space returns
+	failENOSPC.Store(false)
+	rec4, _ := owner.createShare(t, 0)
+	if rec4.Code != http.StatusCreated {
+		t.Fatalf("share 4 after recovery expected 201, got %d: %s", rec4.Code, rec4.Body.String())
 	}
 }

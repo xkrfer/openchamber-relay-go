@@ -14,6 +14,15 @@
 //   RELAY_HOOK_MAX_EVENTS   relay-wide waiting event cap (default 20000)
 //   RELAY_HOOK_MAX_MAILBOXES relay-wide mailbox cap (default 10000)
 //   RELAY_HOOK_IDLE_DAYS    days without a sync before a host's registration is dropped (default 30)
+//   RELAY_HOOK_READ_TIMEOUT_SEC max seconds to read an inbound/host webhook body (default 10)
+//   RELAY_SHARE_MAX_MB      relay-wide encrypted share disk cap in MiB (default 1024)
+//   RELAY_SHARE_MAX_COUNT   relay-wide encrypted share count cap (default 1000)
+//   RELAY_MAX_WS_FRAME_MB   maximum WebSocket frame size in MiB (default 4)
+//   RELAY_MAX_CONNS         global concurrent WebSocket connection cap (default 4096)
+//   RELAY_MAX_CONNS_PER_IP  per-IP concurrent WebSocket connection cap (default 64)
+//   RELAY_MAX_ROOMS         global active room cap (default 10000)
+//   RELAY_ALLOWED_ORIGINS   comma-separated allowed WebSocket Origin values (default empty = allow all)
+//   RELAY_TRUST_PROXY       trust X-Real-IP / X-Forwarded-For for per-IP limits (default false)
 package main
 
 import (
@@ -32,7 +41,9 @@ import (
 	"time"
 
 	"github.com/xkrfer/openchamber-relay-go/internal/hooks"
+	"github.com/xkrfer/openchamber-relay-go/internal/protocol"
 	"github.com/xkrfer/openchamber-relay-go/internal/server"
+	"github.com/xkrfer/openchamber-relay-go/internal/share"
 )
 
 func envOr(key, fallback string) string {
@@ -71,6 +82,25 @@ func resolveDir(override, usageDB, sub string) string {
 	return abs
 }
 
+func parseBoolEnv(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
 func main() {
 	log.SetFlags(0)
 
@@ -89,13 +119,34 @@ func main() {
 	hookLimits.MaxMailboxes = int(positiveFloat(os.Getenv("RELAY_HOOK_MAX_MAILBOXES"), float64(defaults.MaxMailboxes)))
 	hookLimits.IdleDuration = hooks.HookIdleDuration(os.Getenv("RELAY_HOOK_IDLE_DAYS"))
 
+	shareDefaults := share.DefaultStoreLimits()
+	shareLimits := shareDefaults
+	shareLimits.MaxBytes = int64(positiveFloat(os.Getenv("RELAY_SHARE_MAX_MB"), float64(shareDefaults.MaxBytes/(1024*1024))) * 1024 * 1024)
+	shareLimits.MaxShares = int(positiveFloat(os.Getenv("RELAY_SHARE_MAX_COUNT"), float64(shareDefaults.MaxShares)))
+
+	hookReadTimeout := time.Duration(positiveFloat(os.Getenv("RELAY_HOOK_READ_TIMEOUT_SEC"), hooks.DefaultReadTimeout.Seconds()) * float64(time.Second))
+	maxWSFrameBytes := int64(positiveFloat(os.Getenv("RELAY_MAX_WS_FRAME_MB"), float64(protocol.DefaultMaxWSFrameBytes/(1024*1024))) * 1024 * 1024)
+	maxConnsGlobal := int(positiveFloat(os.Getenv("RELAY_MAX_CONNS"), float64(protocol.DefaultMaxConnsGlobal)))
+	maxConnsPerIP := int(positiveFloat(os.Getenv("RELAY_MAX_CONNS_PER_IP"), float64(protocol.DefaultMaxConnsPerIP)))
+	maxRooms := int(positiveFloat(os.Getenv("RELAY_MAX_ROOMS"), float64(protocol.DefaultMaxRooms)))
+	allowedOrigins := splitCSV(os.Getenv("RELAY_ALLOWED_ORIGINS"))
+	trustProxy := parseBoolEnv(os.Getenv("RELAY_TRUST_PROXY"))
+
 	relaySrv, err := server.New(server.Config{
-		UsageDBPath:   usageDB,
-		ShareDir:      shareDir,
-		ShareOrigin:   shareOrigin,
-		HookDir:       hookDir,
-		HooksDisabled: hooksDisabled,
-		HookLimits:    hookLimits,
+		UsageDBPath:     usageDB,
+		ShareDir:        shareDir,
+		ShareOrigin:     shareOrigin,
+		ShareLimits:     shareLimits,
+		HookDir:         hookDir,
+		HooksDisabled:   hooksDisabled,
+		HookLimits:      hookLimits,
+		HookReadTimeout: hookReadTimeout,
+		MaxWSFrameBytes: maxWSFrameBytes,
+		MaxConnsGlobal:  maxConnsGlobal,
+		MaxConnsPerIP:   maxConnsPerIP,
+		MaxRooms:        maxRooms,
+		AllowedOrigins:  allowedOrigins,
+		TrustProxy:      trustProxy,
 	})
 	if err != nil {
 		log.Fatalf("[relay] startup failed: %v", err)
@@ -106,6 +157,9 @@ func main() {
 		Addr:              addr,
 		Handler:           relaySrv,
 		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	ln, err := net.Listen("tcp", addr)

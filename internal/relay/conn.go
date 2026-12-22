@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/xkrfer/openchamber-relay-go/internal/protocol"
 )
 
 // FrameType distinguishes WebSocket text and binary data frames.
@@ -40,8 +42,16 @@ type WSConn struct {
 	closed bool
 }
 
-// NewWSConn wraps a gorilla WebSocket connection.
-func NewWSConn(conn *websocket.Conn) *WSConn {
+// NewWSConn wraps a gorilla WebSocket connection, clearing any HTTP server
+// deadlines inherited before hijack and enforcing a maximum incoming frame size.
+func NewWSConn(conn *websocket.Conn, readLimit ...int64) *WSConn {
+	_ = conn.SetReadDeadline(time.Time{})
+	_ = conn.SetWriteDeadline(time.Time{})
+	limit := int64(protocol.DefaultMaxWSFrameBytes)
+	if len(readLimit) > 0 && readLimit[0] > 0 {
+		limit = readLimit[0]
+	}
+	conn.SetReadLimit(limit)
 	return &WSConn{conn: conn}
 }
 

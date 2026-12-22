@@ -10,7 +10,7 @@
 #
 # Terminate TLS in front of this container (Caddy/Traefik/nginx) — see deploy/docker-compose.yml.
 
-FROM golang:1.26-alpine AS builder
+FROM golang:1.26.12-alpine AS builder
 
 WORKDIR /src
 
@@ -25,7 +25,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/opencha
 
 FROM alpine:3.21
 
-RUN adduser -D -H -u 10001 relay && mkdir -p /data && chown relay:relay /data
+RUN apk upgrade --no-cache && adduser -D -H -u 10001 relay && mkdir -p /data && chown relay:relay /data
 
 COPY --from=builder /out/openchamber-relay /usr/local/bin/openchamber-relay
 

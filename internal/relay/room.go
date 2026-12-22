@@ -428,18 +428,24 @@ func (r *Room) setStuckTimerLocked(connectionID string) {
 	r.stuckTimers[connectionID] = time.AfterFunc(r.stuckTimeout, func() {
 		r.mu.Lock()
 		delete(r.stuckTimers, connectionID)
-		if r.clients[connectionID] == nil || r.dataSockets[connectionID] != nil {
+		client := r.clients[connectionID]
+		if client == nil || r.dataSockets[connectionID] != nil {
 			r.mu.Unlock()
 			return
 		}
 		ctrl := r.control
 		r.mu.Unlock()
 
-		log.Printf("[relay] stuck control reset connectionId=%s code=%d", connectionID, protocol.CloseStuckControl)
-		// Close without unregistering: onControlClose runs and starts the control-loss grace window.
 		if ctrl != nil {
+			log.Printf("[relay] stuck control reset connectionId=%s code=%d", connectionID, protocol.CloseStuckControl)
+			// Close without unregistering: onControlClose runs and starts the control-loss grace window.
 			ctrl.close(protocol.CloseStuckControl, "Control unresponsive")
+			return
 		}
+
+		// No host-control is present in this room; do not allow an unauthenticated client to park forever.
+		log.Printf("[relay] closing unattached client without host connectionId=%s code=%d", connectionID, protocol.CloseHostUnavailable)
+		client.close(protocol.CloseHostUnavailable, "Host unavailable")
 	})
 }
 

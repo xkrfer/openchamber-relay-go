@@ -235,3 +235,21 @@ func TestStuckControlReset(t *testing.T) {
 
 	waitUntil(t, time.Second, func() bool { return room.IsEmpty() }, "client should close after grace")
 }
+
+func TestUnattachedClientWithoutHostClosesAfterTimeout(t *testing.T) {
+	room := NewRoom("orphan-client-test", RoomOptions{
+		StuckTimeout: 30 * time.Millisecond,
+	})
+	defer room.Dispose()
+
+	client := &mockConn{}
+	_, clientClose := room.ConnectClient("c1", client)
+	client.onClose = clientClose
+
+	waitUntil(t, time.Second, func() bool {
+		codes := client.closedCodes()
+		return len(codes) == 1 && codes[0] == protocol.CloseHostUnavailable
+	}, "client without host should close with 4008")
+
+	waitUntil(t, time.Second, func() bool { return room.IsEmpty() }, "room should become empty")
+}

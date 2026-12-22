@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -18,6 +19,10 @@ const (
 	headerTS  = "X-Openchamber-Ts"
 	headerSig = "X-Openchamber-Sig"
 	headerPK  = "X-Openchamber-Pk"
+
+	// DefaultReadTimeout bounds how long a slow client may hold an inbound
+	// webhook admission slot or host JSON request open while streaming its body.
+	DefaultReadTimeout = 10 * time.Second
 )
 
 var errBodyTooLarge = errors.New("body too large")
@@ -52,18 +57,33 @@ func EventHeaders(h http.Header) map[string]string {
 
 // Handler serves all /h and /h/* HTTP routes.
 type Handler struct {
-	Backend Backend
-	Admit   AdmitFunc
-	Now     func() time.Time
+	Backend     Backend
+	Admit       AdmitFunc
+	Now         func() time.Time
+	ReadTimeout time.Duration
 }
 
 // NewHandler creates an HTTP handler for the webhook mailbox.
 func NewHandler(backend Backend, admit AdmitFunc) *Handler {
 	return &Handler{
-		Backend: backend,
-		Admit:   admit,
-		Now:     time.Now,
+		Backend:     backend,
+		Admit:       admit,
+		Now:         time.Now,
+		ReadTimeout: DefaultReadTimeout,
 	}
+}
+
+func isTimeoutErr(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func (h *Handler) applyReadDeadline(w http.ResponseWriter) {
+	if h.ReadTimeout <= 0 {
+		return
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(h.ReadTimeout))
 }
 
 // IsHookPath reports whether pathname belongs to the webhook mailbox.
@@ -170,10 +190,19 @@ func (h *Handler) verifyHost(w http.ResponseWriter, r *http.Request, body []byte
 }
 
 func (h *Handler) handleHostCall(w http.ResponseWriter, r *http.Request, op HostOp) {
+	h.applyReadDeadline(w)
 	body, err := readLimited(r, MaxHostJSONBody)
 	if err != nil {
 		w.Header().Set("Connection", "close")
-		writeText(w, http.StatusRequestEntityTooLarge, "Body too large")
+		if isTimeoutErr(err) {
+			writeText(w, http.StatusRequestTimeout, "Request timeout")
+			return
+		}
+		if errors.Is(err, errBodyTooLarge) {
+			writeText(w, http.StatusRequestEntityTooLarge, "Body too large")
+			return
+		}
+		writeText(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 	serverID, ts, ok := h.verifyHost(w, r, body)
@@ -243,8 +272,14 @@ func (h *Handler) handleInbound(w http.ResponseWriter, r *http.Request, serverID
 		defer release()
 	}
 
+	h.applyReadDeadline(w)
 	body, err := readLimited(r, reserve)
 	if err != nil {
+		if isTimeoutErr(err) {
+			w.Header().Set("Connection", "close")
+			writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "timeout"})
+			return
+		}
 		if errors.Is(err, errBodyTooLarge) {
 			w.Header().Set("Connection", "close")
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "too-large", "limit": MaxHookBody})

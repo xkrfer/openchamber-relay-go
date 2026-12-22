@@ -6,9 +6,28 @@
 package share
 
 import (
+	"errors"
 	"regexp"
 	"time"
 )
+
+// ErrShareCapacity is returned when relay-wide share disk or count quotas are exceeded
+// or the underlying filesystem runs out of space.
+var ErrShareCapacity = errors.New("share storage capacity exceeded")
+
+// StoreLimits bounds relay-wide share disk usage and share count.
+type StoreLimits struct {
+	MaxBytes  int64
+	MaxShares int
+}
+
+// DefaultStoreLimits returns default relay-wide share quotas (1 GiB / 1000 shares).
+func DefaultStoreLimits() StoreLimits {
+	return StoreLimits{
+		MaxBytes:  1024 * 1024 * 1024,
+		MaxShares: 1000,
+	}
+}
 
 // Kind identifies the shared document kind.
 type Kind string

@@ -80,3 +80,42 @@ func TestValidateHostAndClient(t *testing.T) {
 		t.Fatalf("expected 403, got %+v", v)
 	}
 }
+
+func TestReplayGuardOneTimeUseAndExpiry(t *testing.T) {
+	g := NewReplayGuard()
+	now := time.Now().UnixMilli()
+
+	q := Query{
+		V:        "1",
+		Role:     RoleHostControl,
+		ServerID: "srv_1",
+		TS:       strconv.FormatInt(now, 10),
+		Sig:      "sig_abc",
+	}
+
+	if !g.CheckAndMark(q, now) {
+		t.Fatal("first use should succeed")
+	}
+	if g.CheckAndMark(q, now+1000) {
+		t.Fatal("replayed handshake within TTL must be rejected")
+	}
+
+	// Different signature succeeds
+	q2 := q
+	q2.Sig = "sig_def"
+	if !g.CheckAndMark(q2, now+1000) {
+		t.Fatal("fresh signature should succeed")
+	}
+
+	// Client role is never blocked by replay guard
+	clientQ := Query{V: "1", Role: RoleClient, ServerID: "srv_1"}
+	if !g.CheckAndMark(clientQ, now) || !g.CheckAndMark(clientQ, now) {
+		t.Fatal("client role should not be rejected by replay guard")
+	}
+
+	// Expired entry can be pruned and no longer blocks after TTL
+	g.Prune(now + DefaultReplayTTLMS + 1)
+	if !g.CheckAndMark(q, now+DefaultReplayTTLMS+1) {
+		t.Fatal("entry past TTL should be allowed after expiry")
+	}
+}

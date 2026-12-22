@@ -33,6 +33,14 @@ const (
 	MaxClientConnectsPerMin = 60
 )
 
+// WebSocket frame & server-wide resource limits.
+const (
+	DefaultMaxWSFrameBytes = 4 * 1024 * 1024 // 4 MiB
+	DefaultMaxConnsGlobal  = 4096
+	DefaultMaxConnsPerIP   = 64
+	DefaultMaxRooms        = 10_000
+)
+
 // HealthResponse is returned by GET /health.
 type HealthResponse struct {
 	OK bool `json:"ok"`
